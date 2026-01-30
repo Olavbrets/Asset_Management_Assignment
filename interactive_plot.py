@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import matplotlib.dates as mdates
+import matplotlib.ticker as mtick
 import matplotlib.pyplot as plt
 import pandas as pd
+import seaborn as sns
 
 
 def _equal_weighted(df: pd.DataFrame, metric: str) -> pd.Series:
@@ -10,9 +13,18 @@ def _equal_weighted(df: pd.DataFrame, metric: str) -> pd.Series:
 
 def _value_weighted_return(df: pd.DataFrame) -> pd.Series:
     df = df.dropna(subset=["RET", "ME"])
-    return df.groupby("mdate_dt").apply(
-        lambda g: (g["RET"] * g["ME"]).sum() / g["ME"].sum()
-    )
+    if df.empty:
+        return pd.Series(dtype=float)
+    df = df.assign(weighted_ret=df["RET"] * df["ME"])
+    grouped = df.groupby("mdate_dt").agg(ret_sum=("weighted_ret", "sum"), w_sum=("ME", "sum"))
+    return grouped["ret_sum"] / grouped["w_sum"]
+
+def _to_index(series: pd.Series) -> pd.Series:
+    series = series.dropna()
+    if series.empty:
+        return series
+    index = (1 + series).cumprod()
+    return index / index.iloc[0] * 100
 
 
 def show_widgets(monthly: pd.DataFrame) -> None:
@@ -28,6 +40,8 @@ def show_widgets(monthly: pd.DataFrame) -> None:
         df["mdate_dt"] = pd.to_datetime(
             df["mdate"].astype(str), format="%Y%m", errors="coerce"
         )
+
+    sns.set_theme(style="whitegrid", context="talk", palette="deep")
 
     name_options = sorted([n for n in df["name"].dropna().unique()])
     country_options = sorted([c for c in df["country"].dropna().unique()])
@@ -50,6 +64,13 @@ def show_widgets(monthly: pd.DataFrame) -> None:
         value=tuple(dscode_options),
         description="dscode",
         layout=widgets.Layout(width="40%"),
+    )
+
+    series_widget = widgets.ToggleButtons(
+        options=["Returns series", "Index series"],
+        value="Returns series",
+        description="Series",
+        button_style="",
     )
 
     metric_widget = widgets.Dropdown(
@@ -85,10 +106,17 @@ def show_widgets(monthly: pd.DataFrame) -> None:
         description="Group",
     )
 
-    view_widget = widgets.Dropdown(
-        options=["Raw series", "Index view (value-weighted)"],
-        value="Raw series",
-        description="View",
+    rolling_widget = widgets.Checkbox(
+        value=False,
+        description="Show 12M avg",
+    )
+    rf_widget = widgets.Checkbox(
+        value=False,
+        description="Include RF",
+    )
+    stocks_widget = widgets.Checkbox(
+        value=True,
+        description="Show stocks",
     )
 
     min_date = df["mdate_dt"].min()
@@ -99,65 +127,135 @@ def show_widgets(monthly: pd.DataFrame) -> None:
     date_widget = widgets.SelectionRangeSlider(
         options=date_options,
         index=(0, len(date_options) - 1),
-        description="Date",
-        layout=widgets.Layout(width="60%"),
+        description="Date (Y-M)",
+        layout=widgets.Layout(width="100%"),
     )
 
-    def plot_selected(companies, countries, dscodes, metric, group, view, date_range):
+    def plot_selected(
+        companies,
+        countries,
+        dscodes,
+        metric,
+        group,
+        series_type,
+        date_range,
+        show_rolling,
+        show_rf,
+        show_stocks,
+    ):
         start_date, end_date = date_range
         plot_df = df[(df["mdate_dt"] >= start_date) & (df["mdate_dt"] <= end_date)]
+        plot_df = plot_df[plot_df["country"].isin(countries)]
 
-        plt.figure(figsize=(10, 4))
+        plt.figure(figsize=(11, 5))
+
+        is_index = series_type == "Index series"
+        rf_series = (
+            df[["mdate_dt", "RF"]]
+            .dropna(subset=["RF"])
+            .drop_duplicates(subset=["mdate_dt"])
+            .set_index("mdate_dt")["RF"]
+            .sort_index()
+        )
+        rf_series = rf_series[(rf_series.index >= start_date) & (rf_series.index <= end_date)]
 
         if group == "Selected companies":
             plot_df = plot_df[plot_df["name"].isin(companies)]
-            if view == "Raw series":
-                for name, g in plot_df.groupby("name"):
-                    g = g.sort_values("mdate_dt")
-                    plt.plot(g["mdate_dt"], g[metric], label=name)
+            if not is_index:
+                if show_stocks:
+                    for name, g in plot_df.groupby("name"):
+                        g = g.sort_values("mdate_dt")
+                        sns.lineplot(data=g, x="mdate_dt", y=metric, label=name)
             else:
                 series = _value_weighted_return(plot_df)
-                plt.plot(series.index, series.values, label="Index (value-weighted)")
+                index = _to_index(series)
+                sns.lineplot(x=index.index, y=index.values, label="Index (value-weighted)")
+                if show_rolling:
+                    roll = index.rolling(12).mean()
+                    sns.lineplot(x=roll.index, y=roll.values, label="Index 12M avg", linestyle="--")
 
         elif group == "All companies (market)":
-            if view == "Raw series":
+            if not is_index:
                 series = _equal_weighted(plot_df, metric)
-                plt.plot(series.index, series.values, label="Market (equal-weighted)")
+                sns.lineplot(x=series.index, y=series.values, label="Market (equal-weighted)")
+                if show_rolling:
+                    roll = series.rolling(12).mean()
+                    sns.lineplot(x=roll.index, y=roll.values, label="Market 12M avg", linestyle="--")
             else:
                 series = _value_weighted_return(plot_df)
-                plt.plot(series.index, series.values, label="Market (value-weighted)")
+                index = _to_index(series)
+                sns.lineplot(x=index.index, y=index.values, label="Market index (value-weighted)")
+                if show_rolling:
+                    roll = index.rolling(12).mean()
+                    sns.lineplot(x=roll.index, y=roll.values, label="Index 12M avg", linestyle="--")
 
         elif group == "By country":
-            plot_df = plot_df[plot_df["country"].isin(countries)]
             for country, g in plot_df.groupby("country"):
-                if view == "Raw series":
+                if not is_index:
                     series = _equal_weighted(g, metric)
-                    plt.plot(series.index, series.values, label=str(country))
+                    sns.lineplot(x=series.index, y=series.values, label=str(country))
+                    if show_rolling:
+                        roll = series.rolling(12).mean()
+                        sns.lineplot(x=roll.index, y=roll.values, label=f"{country} 12M avg", linestyle="--")
                 else:
                     series = _value_weighted_return(g)
-                    plt.plot(series.index, series.values, label=f"{country} (value-weighted)")
+                    index = _to_index(series)
+                    sns.lineplot(x=index.index, y=index.values, label=f"{country} index")
+                    if show_rolling:
+                        roll = index.rolling(12).mean()
+                        sns.lineplot(x=roll.index, y=roll.values, label=f"{country} 12M avg", linestyle="--")
 
         elif group == "By dscode":
             plot_df = plot_df[plot_df["dscode"].isin(dscodes)]
             for code, g in plot_df.groupby("dscode"):
-                if view == "Raw series":
+                if not is_index:
                     series = _equal_weighted(g, metric)
-                    plt.plot(series.index, series.values, label=str(code))
+                    sns.lineplot(x=series.index, y=series.values, label=None)
+                    if show_rolling:
+                        roll = series.rolling(12).mean()
+                        sns.lineplot(x=roll.index, y=roll.values, label=None, linestyle="--")
                 else:
                     series = _value_weighted_return(g)
-                    plt.plot(series.index, series.values, label=f"{code} (value-weighted)")
+                    index = _to_index(series)
+                    sns.lineplot(x=index.index, y=index.values, label=None)
+                    if show_rolling:
+                        roll = index.rolling(12).mean()
+                        sns.lineplot(x=roll.index, y=roll.values, label=None, linestyle="--")
 
-        plt.title(f"{metric} over time")
+        if show_rf and not rf_series.empty:
+            if is_index:
+                rf_index = _to_index(rf_series)
+                sns.lineplot(x=rf_index.index, y=rf_index.values, label="RF index", color="black")
+            else:
+                sns.lineplot(x=rf_series.index, y=rf_series.values, label="RF", color="black")
+
+        title = f"{metric} over time"
+        if is_index:
+            title = "Index level (base 100) over time"
+        plt.title(title)
         plt.xlabel("Date")
-        plt.ylabel(metric if view == "Raw series" else "Value-weighted RET")
-        plt.legend()
+        if is_index:
+            plt.ylabel("Index level (base 100)")
+        else:
+            plt.ylabel(metric)
+            if metric in {"RET", "RET11", "MktRF", "SMB", "HML", "RF", "WML"}:
+                plt.gca().yaxis.set_major_formatter(mtick.PercentFormatter(1.0))
+        plt.gca().xaxis.set_major_locator(mdates.YearLocator(base=2))
+        plt.gca().xaxis.set_major_formatter(mdates.DateFormatter("%Y"))
+        plt.gca().tick_params(axis="x", rotation=0)
+        if group != "By dscode":
+            plt.legend(frameon=False, ncol=2)
+        sns.despine()
         plt.tight_layout()
         plt.show()
 
     ui = widgets.VBox(
         [
             group_widget,
-            view_widget,
+            series_widget,
+            rolling_widget,
+            rf_widget,
+            stocks_widget,
             company_widget,
             country_widget,
             dscode_widget,
@@ -173,8 +271,11 @@ def show_widgets(monthly: pd.DataFrame) -> None:
             "dscodes": dscode_widget,
             "metric": metric_widget,
             "group": group_widget,
-            "view": view_widget,
+            "series_type": series_widget,
             "date_range": date_widget,
+            "show_rolling": rolling_widget,
+            "show_rf": rf_widget,
+            "show_stocks": stocks_widget,
         },
     )
     display(ui, out)

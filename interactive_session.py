@@ -4,3 +4,5 @@ from interactive_plot import show_widgets
 
 monthly = load_data()
 show_widgets(monthly)
+
+# %%
